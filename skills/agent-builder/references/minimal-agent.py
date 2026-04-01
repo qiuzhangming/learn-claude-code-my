@@ -21,7 +21,12 @@ client = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
 MODEL = os.getenv("MODEL_NAME", "claude-sonnet-4-20250514")
 WORKDIR = Path.cwd()
 
-# System prompt - keep it simple
+# system prompt 是每轮都会一起发给模型的长期指令。
+# 这里故意写得很短，只交代三件事：
+# 1. 模型的角色是什么
+# 2. 工作时更偏向什么行为
+# 3. 做完后要怎样收尾
+# 对最小 Agent 来说，重点是避免把工作流提前写死在提示词里。
 SYSTEM = f"""You are a coding agent at {WORKDIR}.
 
 Rules:

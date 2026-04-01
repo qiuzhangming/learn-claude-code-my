@@ -39,6 +39,9 @@ client = Anthropic(
 )
 MODEL = os.getenv("MODEL_NAME", "claude-sonnet-4-20250514")
 
+# SYSTEM 是每轮都会发送给模型的长期指令块。
+# Level 0 这里故意写得很激进：
+# 它在告诉模型“只靠一个 bash 工具，也能完成读取、写入，甚至递归调用自己”。
 SYSTEM = """You are a coding agent. Use bash for everything:
 - Read: cat, grep, find, ls
 - Write: echo 'content' > file
@@ -100,6 +103,9 @@ client = Anthropic(
 MODEL = os.getenv("MODEL_NAME", "claude-sonnet-4-20250514")
 WORKDIR = Path.cwd()
 
+# Level 1 的 system prompt 仍然保持简短，
+# 但已经开始明确约束工作风格：
+# 优先用工具、不要臆造路径、修改尽量小、最后要总结。
 SYSTEM = f"""You are a coding agent at {{WORKDIR}}.
 
 Rules:

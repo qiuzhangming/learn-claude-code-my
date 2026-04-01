@@ -145,7 +145,9 @@ def run_task(description: str, prompt: str, agent_type: str,
 
     config = AGENT_TYPES[agent_type]
 
-    # Agent-specific system prompt
+    # 这是子 Agent 自己的 system prompt。
+    # 它的作用是把子 Agent 的身份、权限范围和交付风格讲清楚：
+    # 父 Agent 负责调度，子 Agent 只负责聚焦完成当前分配到的那件事。
     sub_system = f"""You are a {agent_type} subagent at {workdir}.
 
 {config["prompt"]}
