@@ -60,17 +60,11 @@ s10_team_protocols.py - 团队协议
 它就像工单编号，能把“发起请求”和“回来的响应”准确串起来。
 """
 
-# 这里导入 json，供后面代码使用。
 import json
-# 这里导入 os，供后面代码使用。
 import os
-# 这里导入 subprocess，供后面代码使用。
 import subprocess
-# 这里导入 threading，供后面代码使用。
 import threading
-# 这里导入 time，供后面代码使用。
 import time
-# 这里导入 uuid，供后面代码使用。
 import uuid
 from pathlib import Path
 from anthropic import Anthropic
@@ -107,21 +101,41 @@ VALID_MSG_TYPES = {
 
 # -- 请求跟踪器：通过 request_id 关联请求与响应 --
 # 这两个字典就是协议层的“内存状态表”。
+# 可以把它们理解成两块共享白板：
+# - shutdown_requests 记录关机请求的当前状态
+# - plan_requests 记录计划审批请求的当前状态
+# request_id 就像工单编号，负责把“发出的请求”和“回来的响应”准确配对。
 shutdown_requests = {}
 plan_requests = {}
+# 因为 lead 线程和多个 teammate 线程都会同时读写这两张状态表，
+# 所以这里要用一把全局锁保护并发访问，避免状态互相覆盖或读到半更新数据。
 _tracker_lock = threading.Lock()
 
 
 # -- MessageBus：每个队友一个 JSONL 收件箱 --
 class MessageBus:
-    """基于 JSONL 文件的团队消息总线。"""
+    """
+    基于 JSONL 文件的团队消息总线。
+
+    它的职责很单纯：
+    - send：往某个人的 inbox 文件里追加消息
+    - read_inbox：把该人的未读消息全部取出来，然后清空 inbox
+
+    所以 MessageBus 本身不理解协议语义，
+    它只负责“送信”和“收信”。
+    """
     def __init__(self, inbox_dir: Path):
         """初始化收件箱目录。"""
         self.dir = inbox_dir
         self.dir.mkdir(parents=True, exist_ok=True)
     def send(self, sender: str, to: str, content: str,
              msg_type: str = "message", extra: dict = None) -> str:
-        """向目标收件箱追加一条协议或普通消息。"""
+        """
+        向目标收件箱追加一条协议或普通消息。
+
+        `msg_type` 决定这是一条普通消息，还是某种协议消息；
+        `extra` 则用于携带 request_id、approve 这类协议字段。
+        """
         if msg_type not in VALID_MSG_TYPES:
             return f"Error: Invalid type '{msg_type}'. Valid: {VALID_MSG_TYPES}"
         msg = {
@@ -133,20 +147,25 @@ class MessageBus:
         if extra:
             msg.update(extra)
         inbox_path = self.dir / f"{to}.jsonl"
-        # 在上下文管理器中执行下面的代码。
+        # inbox 按“每人一个 jsonl 文件”的方式保存。
+        # 追加写入意味着消息不会覆盖之前的未读消息。
         with open(inbox_path, "a") as f:
             f.write(json.dumps(msg) + "\n")
         return f"Sent {msg_type} to {to}"
     def read_inbox(self, name: str) -> list:
-        """读取并清空指定收件箱。"""
+        """
+        读取并清空指定收件箱。
+
+        这里采用“drain”语义：
+        取出来的消息会立刻从 inbox 里清掉。
+        这样同一条消息不会在下一轮又被重复读取。
+        """
         inbox_path = self.dir / f"{name}.jsonl"
         if not inbox_path.exists():
             return []
-        # 这里初始化或重建当前要发给模型的消息历史。
         messages = []
         for line in inbox_path.read_text().strip().splitlines():
             if line:
-                # 这里把新的内容追加到消息历史中。
                 messages.append(json.loads(line))
         inbox_path.write_text("")
         return messages
@@ -163,7 +182,14 @@ BUS = MessageBus(INBOX_DIR)
 
 # -- TeammateManager：带关机协议与计划审批协议 --
 class TeammateManager:
-    """负责运行支持协议握手的持久化队友线程。"""
+    """
+    负责运行支持协议握手的持久化队友线程。
+
+    和 s09 相比，这个类不只是“帮队友开线程”，
+    还负责把协议能力接进队友执行环境：
+    - 队友要能回应 shutdown_request
+    - 队友要能主动提交 plan_approval
+    """
     def __init__(self, team_dir: Path):
         """初始化团队目录、配置和线程状态。"""
         self.dir = team_dir
@@ -186,17 +212,25 @@ class TeammateManager:
                 return m
         return None
     def spawn(self, name: str, role: str, prompt: str) -> str:
-        """启动或重启一个带协议支持的队友线程。"""
+        """
+        启动或重启一个带协议支持的队友线程。
+
+        这里依旧保留 s09 的“命名队友”模型：
+        同名队友不是每次都新建身份，而是可以被重新唤醒继续工作。
+        """
         member = self._find_member(name)
         if member:
+            # 如果同名队友还在忙，就拒绝重复启动，避免一个名字对应多个工作线程。
             if member["status"] not in ("idle", "shutdown"):
                 return f"Error: '{name}' is currently {member['status']}"
             member["status"] = "working"
             member["role"] = role
         else:
+            # 第一次出现的名字会被正式登记进团队配置。
             member = {"name": name, "role": role, "status": "working"}
             self.config["members"].append(member)
         self._save_config()
+        # 每个队友都在自己的后台线程里运行，这样 lead 不会被单个队友阻塞。
         thread = threading.Thread(
             target=self._teammate_loop,
             args=(name, role, prompt),
@@ -220,23 +254,24 @@ class TeammateManager:
             f"Submit plans via plan_approval before major work. "
             f"Respond to shutdown_request with shutdown_response."
         )
-        # 这里初始化或重建当前要发给模型的消息历史。
+        # 每个队友有自己的独立消息历史。
+        # 协议消息、普通消息、工具结果都会进入这份本地上下文，
+        # 但不会直接和 lead 的历史混在一起。
         messages = [{"role": "user", "content": prompt}]
-        # 这里准备当前要提供给模型使用的工具列表。
         tools = self._teammate_tools()
+        # should_exit 是“优雅关机已获批准”的线程内标记。
+        # 它不是收到请求就退出，而是等本轮工具处理结束后再安全收尾。
         should_exit = False
         for _ in range(50):
             inbox = BUS.read_inbox(name)
             for msg in inbox:
                 # 协议消息和普通消息都会被塞进上下文，
                 # 让模型自己决定如何响应。
-                # 这里把新的内容追加到消息历史中。
                 messages.append({"role": "user", "content": json.dumps(msg)})
             if should_exit:
-                # 这里跳出当前循环。
+                # 如果上一轮已经批准关机，就在新一轮开始前真正退出工作循环。
                 break
             try:
-                # 这里把模型本轮返回的结果保存到 response 中。
                 response = client.messages.create(
                     model=MODEL,
                     system=sys_prompt,
@@ -245,22 +280,19 @@ class TeammateManager:
                     max_tokens=8000,
                 )
             except Exception:
-                # 这里跳出当前循环。
+                # 模型调用异常时，当前队友线程直接结束。
                 break
-            # 这里把新的内容追加到消息历史中。
             messages.append({"role": "assistant", "content": response.content})
             if response.stop_reason != "tool_use":
-                # 这里跳出当前循环。
+                # 如果模型不再请求工具，说明本轮工作自然结束。
                 break
-            # 这里准备一个空列表，用来收集本轮工具执行结果。
             results = []
             for block in response.content:
                 if block.type == "tool_use":
-                    # 这里把当前执行结果保存到 output 中，后面会继续回填或打印。
+                    # 这里真正执行的不是“模型里的工具定义”，
+                    # 而是下面 `_exec()` 里那套 Python 实现。
                     output = self._exec(name, block.name, block.input)
-                    # 这里把结果打印到终端。
                     print(f"  [{name}] {block.name}: {str(output)[:120]}")
-                    # 这里把本轮工具结果加入结果列表。
                     results.append({
                         "type": "tool_result",
                         "tool_use_id": block.id,
@@ -269,14 +301,22 @@ class TeammateManager:
                     if block.name == "shutdown_response" and block.input.get("approve"):
                         # 如果队友主动批准关机，就在本轮结束后退出线程。
                         should_exit = True
-            # 这里把新的内容追加到消息历史中。
             messages.append({"role": "user", "content": results})
         member = self._find_member(name)
         if member:
+            # 线程退出时，会把“最终状态”写回团队配置：
+            # - 批准关机 -> shutdown
+            # - 正常结束工作 -> idle
             member["status"] = "shutdown" if should_exit else "idle"
             self._save_config()
     def _exec(self, sender: str, tool_name: str, args: dict) -> str:
-        """执行队友工具，并在需要时更新协议跟踪器。"""
+        """
+        执行队友工具，并在需要时更新协议跟踪器。
+
+        这里是协议层的关键落点：
+        普通工具只返回结果；
+        协议工具除了返回结果，还会改 tracker、发响应消息、更新流程状态。
+        """
         # 基础文件/命令工具仍然沿用 s02 的实现。
         if tool_name == "bash":
             return _run_bash(args["command"])
@@ -295,10 +335,12 @@ class TeammateManager:
             # 一方面更新本地状态表，另一方面把回应发回给 lead。
             req_id = args["request_id"]
             approve = args["approve"]
-            # 在上下文管理器中执行下面的代码。
+            # tracker 里的状态是“流程真相来源”，所以必须先更新它。
             with _tracker_lock:
                 if req_id in shutdown_requests:
                     shutdown_requests[req_id]["status"] = "approved" if approve else "rejected"
+            # 再把同样的 request_id 连同审批结果发回 lead。
+            # 这样 lead 后续能把 inbox 里的响应和 tracker 状态对应起来。
             BUS.send(
                 sender, "lead", args.get("reason", ""),
                 "shutdown_response", {"request_id": req_id, "approve": approve},
@@ -309,42 +351,40 @@ class TeammateManager:
             # 然后等待 lead 后续审批。
             plan_text = args.get("plan", "")
             req_id = str(uuid.uuid4())[:8]
-            # 在上下文管理器中执行下面的代码。
+            # 先把计划请求登记进 tracker，状态从 pending 开始。
             with _tracker_lock:
                 plan_requests[req_id] = {"from": sender, "plan": plan_text, "status": "pending"}
+            # 再把计划文本和 request_id 发给 lead 的 inbox，等待后续审批。
             BUS.send(
                 sender, "lead", plan_text, "plan_approval_response",
-                # 这一行继续补当前列表、字典或调用参数。
                 {"request_id": req_id, "plan": plan_text},
             )
             return f"Plan submitted (request_id={req_id}). Waiting for lead approval."
         return f"Unknown tool: {tool_name}"
     def _teammate_tools(self) -> list:
-        """返回队友线程可见的基础工具和协议工具。"""
+        """
+        返回队友线程可见的基础工具和协议工具。
+
+        这里其实是在定义“队友可参与哪些流程”：
+        基础工具负责干活；
+        shutdown_response 和 plan_approval 负责让队友进入正式协议。
+        """
         # 基础工具仍延续 s02，再叠加 shutdown / plan 两类协议工具。
         return [
-            # 这一行继续补当前列表、字典或调用参数。
             {"name": "bash", "description": "Run a shell command.",
              "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
-            # 这一行继续补当前列表、字典或调用参数。
             {"name": "read_file", "description": "Read file contents.",
              "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
-            # 这一行继续补当前列表、字典或调用参数。
             {"name": "write_file", "description": "Write content to file.",
              "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
-            # 这一行继续补当前列表、字典或调用参数。
             {"name": "edit_file", "description": "Replace exact text in file.",
              "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
-            # 这一行继续补当前列表、字典或调用参数。
             {"name": "send_message", "description": "Send message to a teammate.",
              "input_schema": {"type": "object", "properties": {"to": {"type": "string"}, "content": {"type": "string"}, "msg_type": {"type": "string", "enum": list(VALID_MSG_TYPES)}}, "required": ["to", "content"]}},
-            # 这一行继续补当前列表、字典或调用参数。
             {"name": "read_inbox", "description": "Read and drain your inbox.",
              "input_schema": {"type": "object", "properties": {}}},
-            # 这一行继续补当前列表、字典或调用参数。
             {"name": "shutdown_response", "description": "Respond to a shutdown request. Approve to shut down, reject to keep working.",
              "input_schema": {"type": "object", "properties": {"request_id": {"type": "string"}, "approve": {"type": "boolean"}, "reason": {"type": "string"}}, "required": ["request_id", "approve"]}},
-            # 这一行继续补当前列表、字典或调用参数。
             {"name": "plan_approval", "description": "Submit a plan for lead approval. Provide plan text.",
              "input_schema": {"type": "object", "properties": {"plan": {"type": "string"}}, "required": ["plan"]}},
         ]
@@ -354,7 +394,6 @@ class TeammateManager:
             return "No teammates."
         lines = [f"Team: {self.config['team_name']}"]
         for m in self.config["members"]:
-            # 这里向文本行列表中追加一项。
             lines.append(f"  {m['name']} ({m['role']}): {m['status']}")
         return "\n".join(lines)
     def member_names(self) -> list:
@@ -424,9 +463,15 @@ def _run_edit(path: str, old_text: str, new_text: str) -> str:
 
 # -- 主管 Agent 专用的协议处理函数 --
 def handle_shutdown_request(teammate: str) -> str:
-    """向指定队友发起优雅关机请求，并记录 request_id。"""
+    """
+    向指定队友发起优雅关机请求，并记录 request_id。
+
+    这是关机协议的“发起端”：
+    lead 不是直接把对方状态改成 shutdown，
+    而是先登记一条 pending 请求，再发消息等待对方回应。
+    """
     req_id = str(uuid.uuid4())[:8]
-    # 在上下文管理器中执行下面的代码。
+    # 先把请求登记进 tracker，后面所有响应都靠这个 request_id 来对齐。
     with _tracker_lock:
         shutdown_requests[req_id] = {"target": teammate, "status": "pending"}
     BUS.send(
@@ -435,29 +480,35 @@ def handle_shutdown_request(teammate: str) -> str:
     )
     return f"Shutdown request {req_id} sent to '{teammate}' (status: pending)"
 def handle_plan_review(request_id: str, approve: bool, feedback: str = "") -> str:
-    """审批某个计划请求，并把结果发回对应队友。"""
-    # 在上下文管理器中执行下面的代码。
+    """
+    审批某个计划请求，并把结果发回对应队友。
+
+    这是计划审批协议里 lead 这一侧的“决策落点”：
+    它既要更新 tracker 状态，也要把审批结果通过消息发回原队友。
+    """
     with _tracker_lock:
         req = plan_requests.get(request_id)
     if not req:
         return f"Error: Unknown plan request_id '{request_id}'"
-    # 在上下文管理器中执行下面的代码。
+    # 找到请求后，把 tracker 状态改成 approved 或 rejected。
     with _tracker_lock:
         req["status"] = "approved" if approve else "rejected"
     BUS.send(
         "lead", req["from"], feedback, "plan_approval_response",
-        # 这一行继续补当前列表、字典或调用参数。
         {"request_id": request_id, "approve": approve, "feedback": feedback},
     )
     return f"Plan {req['status']} for '{req['from']}'"
 def _check_shutdown_status(request_id: str) -> str:
-    """查询某个关机请求当前的审批状态。"""
-    # 在上下文管理器中执行下面的代码。
+    """查询某个关机请求当前的状态，方便 lead 跟踪流程有没有走完。"""
     with _tracker_lock:
         return json.dumps(shutdown_requests.get(request_id, {"error": "not found"}))
 
 
 # -- 主管 Agent 的工具分发（12 个工具） --
+# 这里的 lead 工具集可以分成三层：
+# 1. 基础文件工具：bash/read/write/edit
+# 2. 团队协作工具：spawn_teammate/list_teammates/send_message/read_inbox/broadcast
+# 3. 协议工具：shutdown_request / shutdown_response / plan_approval
 TOOL_HANDLERS = {
     "bash":              lambda **kw: _run_bash(kw["command"]),
     "read_file":         lambda **kw: _run_read(kw["path"], kw.get("limit")),
@@ -473,58 +524,51 @@ TOOL_HANDLERS = {
     "plan_approval":     lambda **kw: handle_plan_review(kw["request_id"], kw["approve"], kw.get("feedback", "")),
 }
 
-# 这些基础工具与 s02 一致，只在此基础上扩展协议相关能力。
+# 这份 TOOLS 是发给 lead 模型看的能力清单。
+# 和 s09 相比，真正新增的重点不是“能发更多消息”，
+# 而是把协议动作也显式变成了模型可调用工具。
 TOOLS = [
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "bash", "description": "Run a shell command.",
      "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "read_file", "description": "Read file contents.",
      "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}},
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "write_file", "description": "Write content to file.",
      "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "edit_file", "description": "Replace exact text in file.",
      "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "spawn_teammate", "description": "Spawn a persistent teammate.",
      "input_schema": {"type": "object", "properties": {"name": {"type": "string"}, "role": {"type": "string"}, "prompt": {"type": "string"}}, "required": ["name", "role", "prompt"]}},
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "list_teammates", "description": "List all teammates.",
      "input_schema": {"type": "object", "properties": {}}},
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "send_message", "description": "Send a message to a teammate.",
      "input_schema": {"type": "object", "properties": {"to": {"type": "string"}, "content": {"type": "string"}, "msg_type": {"type": "string", "enum": list(VALID_MSG_TYPES)}}, "required": ["to", "content"]}},
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "read_inbox", "description": "Read and drain the lead's inbox.",
      "input_schema": {"type": "object", "properties": {}}},
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "broadcast", "description": "Send a message to all teammates.",
      "input_schema": {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"]}},
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "shutdown_request", "description": "Request a teammate to shut down gracefully. Returns a request_id for tracking.",
      "input_schema": {"type": "object", "properties": {"teammate": {"type": "string"}}, "required": ["teammate"]}},
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "shutdown_response", "description": "Check the status of a shutdown request by request_id.",
      "input_schema": {"type": "object", "properties": {"request_id": {"type": "string"}}, "required": ["request_id"]}},
-    # 这一行继续补当前列表、字典或调用参数。
     {"name": "plan_approval", "description": "Approve or reject a teammate's plan. Provide request_id + approve + optional feedback.",
      "input_schema": {"type": "object", "properties": {"request_id": {"type": "string"}, "approve": {"type": "boolean"}, "feedback": {"type": "string"}}, "required": ["request_id", "approve"]}},
 ]
 def agent_loop(messages: list):
-    """执行主管 Agent 循环，并在每轮前同步读取收件箱。"""
-    # 在条件成立时持续执行当前循环。
+    """
+    执行主管 Agent 循环，并在每轮前同步读取收件箱。
+
+    和普通单 Agent 最大的不同是：
+    lead 每轮开始前都要先吸收团队里其它线程发回来的协议消息，
+    然后再决定下一步怎么调度或审批。
+    """
     while True:
         inbox = BUS.read_inbox("lead")
         if inbox:
             # lead 在每轮开始前都会先把未读协议消息注入上下文。
-            # 这里把新的内容追加到消息历史中。
             messages.append({
                 "role": "user",
                 "content": f"<inbox>{json.dumps(inbox, indent=2)}</inbox>",
             })
-        # 这里把模型本轮返回的结果保存到 response 中。
         response = client.messages.create(
             model=MODEL,
             system=SYSTEM,
@@ -532,32 +576,24 @@ def agent_loop(messages: list):
             tools=TOOLS,
             max_tokens=8000,
         )
-        # 这里把新的内容追加到消息历史中。
         messages.append({"role": "assistant", "content": response.content})
         if response.stop_reason != "tool_use":
             return
-        # 这里准备一个空列表，用来收集本轮工具执行结果。
         results = []
         for block in response.content:
             if block.type == "tool_use":
                 handler = TOOL_HANDLERS.get(block.name)
                 try:
-                    # 这里把当前执行结果保存到 output 中，后面会继续回填或打印。
                     output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
                 except Exception as e:
-                    # 这里把当前执行结果保存到 output 中，后面会继续回填或打印。
                     output = f"Error: {e}"
-                # 这里把结果打印到终端。
                 print(f"> {block.name}:")
-                # 这里把结果打印到终端。
                 print(str(output)[:200])
-                # 这里把本轮工具结果加入结果列表。
                 results.append({
                     "type": "tool_result",
                     "tool_use_id": block.id,
                     "content": str(output),
                 })
-        # 这里把新的内容追加到消息历史中。
         messages.append({"role": "user", "content": results})
 if __name__ == "__main__":
     # history 保存 lead 与用户之间的会话历史；
