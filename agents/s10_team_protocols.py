@@ -112,6 +112,32 @@ plan_requests = {}
 _tracker_lock = threading.Lock()
 
 
+def _short_text(value, limit: int = 80) -> str:
+    """把长文本压成一行短摘要，方便日志输出时快速看懂流程。"""
+    text = " ".join(str(value).split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def _format_message_summary(msg: dict) -> str:
+    """把一条消息格式化成适合 print 的简短描述。"""
+    req = f" request_id={msg['request_id']}" if "request_id" in msg else ""
+    plan = f" plan={_short_text(msg['plan'], 40)}" if "plan" in msg else ""
+    decision = ""
+    if "approve" in msg:
+        decision = f" approve={msg['approve']}"
+    return (
+        f"{msg.get('type', 'message')} from={msg.get('from', '?')}{req}{decision}"
+        f"{plan} content={_short_text(msg.get('content', ''))}"
+    )
+
+
+def _trace(scope: str, message: str):
+    """统一控制示例脚本里的流程日志格式。"""
+    print(f"[{scope}] {message}")
+
+
 # -- MessageBus：每个队友一个 JSONL 收件箱 --
 class MessageBus:
     """
@@ -151,6 +177,7 @@ class MessageBus:
         # 追加写入意味着消息不会覆盖之前的未读消息。
         with open(inbox_path, "a") as f:
             f.write(json.dumps(msg) + "\n")
+        _trace("bus", f"{sender} -> {to} | {_format_message_summary(msg)}")
         return f"Sent {msg_type} to {to}"
     def read_inbox(self, name: str) -> list:
         """
@@ -168,6 +195,9 @@ class MessageBus:
             if line:
                 messages.append(json.loads(line))
         inbox_path.write_text("")
+        if messages:
+            summaries = "; ".join(_format_message_summary(msg) for msg in messages)
+            _trace("inbox", f"{name} 收到 {len(messages)} 条消息并清空收件箱: {summaries}")
         return messages
     def broadcast(self, sender: str, content: str, teammates: list) -> str:
         """向所有队友广播消息。"""
@@ -231,6 +261,7 @@ class TeammateManager:
             self.config["members"].append(member)
         self._save_config()
         # 每个队友都在自己的后台线程里运行，这样 lead 不会被单个队友阻塞。
+        _trace("team", f"启动队友 '{name}' role={role} status=working")
         thread = threading.Thread(
             target=self._teammate_loop,
             args=(name, role, prompt),
@@ -262,14 +293,18 @@ class TeammateManager:
         # should_exit 是“优雅关机已获批准”的线程内标记。
         # 它不是收到请求就退出，而是等本轮工具处理结束后再安全收尾。
         should_exit = False
+        _trace(name, f"线程启动，角色={role}，初始任务={_short_text(prompt)}")
         for _ in range(50):
             inbox = BUS.read_inbox(name)
             for msg in inbox:
                 # 协议消息和普通消息都会被塞进上下文，
                 # 让模型自己决定如何响应。
                 messages.append({"role": "user", "content": json.dumps(msg)})
+            if inbox:
+                _trace(name, f"已把 {len(inbox)} 条 inbox 消息注入上下文，准备继续决策")
             if should_exit:
                 # 如果上一轮已经批准关机，就在新一轮开始前真正退出工作循环。
+                _trace(name, "上一轮已经批准关机，本轮不再请求模型，开始退出线程")
                 break
             try:
                 response = client.messages.create(
@@ -279,12 +314,14 @@ class TeammateManager:
                     tools=tools,
                     max_tokens=8000,
                 )
-            except Exception:
+            except Exception as e:
                 # 模型调用异常时，当前队友线程直接结束。
+                _trace(name, f"模型调用异常，线程提前结束: {e}")
                 break
             messages.append({"role": "assistant", "content": response.content})
             if response.stop_reason != "tool_use":
                 # 如果模型不再请求工具，说明本轮工作自然结束。
+                _trace(name, "模型本轮没有继续请求工具，线程自然结束")
                 break
             results = []
             for block in response.content:
@@ -292,7 +329,7 @@ class TeammateManager:
                     # 这里真正执行的不是“模型里的工具定义”，
                     # 而是下面 `_exec()` 里那套 Python 实现。
                     output = self._exec(name, block.name, block.input)
-                    print(f"  [{name}] {block.name}: {str(output)[:120]}")
+                    _trace(name, f"工具 {block.name} 完成 -> {_short_text(output, 120)}")
                     results.append({
                         "type": "tool_result",
                         "tool_use_id": block.id,
@@ -300,6 +337,7 @@ class TeammateManager:
                     })
                     if block.name == "shutdown_response" and block.input.get("approve"):
                         # 如果队友主动批准关机，就在本轮结束后退出线程。
+                        _trace(name, f"已批准关机 request_id={block.input.get('request_id')}; 本轮收尾后退出")
                         should_exit = True
             messages.append({"role": "user", "content": results})
         member = self._find_member(name)
@@ -309,6 +347,7 @@ class TeammateManager:
             # - 正常结束工作 -> idle
             member["status"] = "shutdown" if should_exit else "idle"
             self._save_config()
+            _trace(name, f"线程结束，最终状态={member['status']}")
     def _exec(self, sender: str, tool_name: str, args: dict) -> str:
         """
         执行队友工具，并在需要时更新协议跟踪器。
@@ -339,6 +378,10 @@ class TeammateManager:
             with _tracker_lock:
                 if req_id in shutdown_requests:
                     shutdown_requests[req_id]["status"] = "approved" if approve else "rejected"
+                    _trace(
+                        "shutdown",
+                        f"{sender} 更新关机请求 {req_id}: status={shutdown_requests[req_id]['status']}",
+                    )
             # 再把同样的 request_id 连同审批结果发回 lead。
             # 这样 lead 后续能把 inbox 里的响应和 tracker 状态对应起来。
             BUS.send(
@@ -354,6 +397,10 @@ class TeammateManager:
             # 先把计划请求登记进 tracker，状态从 pending 开始。
             with _tracker_lock:
                 plan_requests[req_id] = {"from": sender, "plan": plan_text, "status": "pending"}
+                _trace(
+                    "plan",
+                    f"{sender} 提交计划审批 request_id={req_id} status=pending plan={_short_text(plan_text)}",
+                )
             # 再把计划文本和 request_id 发给 lead 的 inbox，等待后续审批。
             BUS.send(
                 sender, "lead", plan_text, "plan_approval_response",
@@ -474,6 +521,7 @@ def handle_shutdown_request(teammate: str) -> str:
     # 先把请求登记进 tracker，后面所有响应都靠这个 request_id 来对齐。
     with _tracker_lock:
         shutdown_requests[req_id] = {"target": teammate, "status": "pending"}
+    _trace("shutdown", f"lead 创建关机请求 {req_id} -> target={teammate} status=pending")
     BUS.send(
         "lead", teammate, "Please shut down gracefully.",
         "shutdown_request", {"request_id": req_id},
@@ -489,10 +537,15 @@ def handle_plan_review(request_id: str, approve: bool, feedback: str = "") -> st
     with _tracker_lock:
         req = plan_requests.get(request_id)
     if not req:
+        _trace("plan", f"lead 审批失败: request_id={request_id} 不存在")
         return f"Error: Unknown plan request_id '{request_id}'"
     # 找到请求后，把 tracker 状态改成 approved 或 rejected。
     with _tracker_lock:
         req["status"] = "approved" if approve else "rejected"
+        _trace(
+            "plan",
+            f"lead 审批 request_id={request_id} from={req['from']} -> status={req['status']} feedback={_short_text(feedback)}",
+        )
     BUS.send(
         "lead", req["from"], feedback, "plan_approval_response",
         {"request_id": request_id, "approve": approve, "feedback": feedback},
@@ -565,6 +618,7 @@ def agent_loop(messages: list):
         inbox = BUS.read_inbox("lead")
         if inbox:
             # lead 在每轮开始前都会先把未读协议消息注入上下文。
+            _trace("lead", f"本轮开始先处理 inbox，共 {len(inbox)} 条协议/普通消息")
             messages.append({
                 "role": "user",
                 "content": f"<inbox>{json.dumps(inbox, indent=2)}</inbox>",
@@ -587,8 +641,8 @@ def agent_loop(messages: list):
                     output = handler(**block.input) if handler else f"Unknown tool: {block.name}"
                 except Exception as e:
                     output = f"Error: {e}"
-                print(f"> {block.name}:")
-                print(str(output)[:200])
+                _trace("lead", f"执行工具 {block.name} input={_short_text(block.input)}")
+                _trace("lead", f"工具 {block.name} 输出 -> {_short_text(output, 200)}")
                 results.append({
                     "type": "tool_result",
                     "tool_use_id": block.id,
